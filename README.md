@@ -11,7 +11,7 @@ ThreadLens is a client-side SQLite JSONB thread inspector and cross-worker A2A d
 When running a fast-brain / slow-brain application modeled on `examples/frontdesk/` (`frontend` delegating over A2A to `backend` with `SQLiteStorage`, `SessionState`, `InputRequired`, and `needs_approval`), two layers of the same bug break durable continuation across any worker restart (new ephemeral loopback port) or LiveKit Cloud deployment rollout (`<deployment>` path segment change):
 
 1. **Case 1A — Default `RemoteAgent(backend_agent.text)`** (used in all four official v2.0 examples: `frontdesk`, `hotel-receptionist`, `airline-support`, and `delegation-voice`):
-   - `RemoteAgent.id` (`a2a.py:92`) defaults to `target.delegation_url()`, which embeds the runtime host/port (`http://127.0.0.1:<port>/agents/<agent>/_/<endpoint>`) locally or `<deployment>` (`https://<project>.livekit.cloud/agents/<agent>/<deployment>/<endpoint>`) on Cloud.
+   - `RemoteAgent.id` (`a2a.py:87-90`) defaults to `target.delegation_url()`, which embeds the runtime host/port (`http://127.0.0.1:<port>/agents/<agent>/_/<endpoint>`) locally or `<deployment>` (`https://<project>.livekit.cloud/agents/<agent>/<deployment>/<endpoint>`) on Cloud.
    - After a worker restarts on a new port or rolls out a new deployment, Turn 2 fails with `ToolError: this remote has no known tasks` and orphans the waiting backend task.
 2. **Case 1B — Explicit `RemoteAgent(backend_agent.text, id="backend")`**:
    - Even with an explicit stable `id`, `lk-agents-core/src/session/remote.rs:207` enforces `remote.endpoint == endpoint` against the runtime `delegation_url`, so Turn 2 fails with `StorageError::Invalid: the saved remote endpoint changed`.
