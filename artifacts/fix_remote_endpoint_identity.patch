@@ -1,0 +1,128 @@
+diff --git a/rust/crates/lk-agents-worker/src/server/settings.rs b/rust/crates/lk-agents-worker/src/server/settings.rs
+index 8e2a1f4..c4b90d1 100644
+--- a/rust/crates/lk-agents-worker/src/server/settings.rs
++++ b/rust/crates/lk-agents-worker/src/server/settings.rs
+@@ -451,6 +451,14 @@ impl ServerSettings {
+         endpoint_url_base(&self.ws_url, &self.agent_name, &self.deployment)
+             .map(|base| format!("{base}/{endpoint}"))
+     }
++
++    /// Stable logical identity for a same-app endpoint, independent of ephemeral loopback ports
++    /// and rolling deployment identifiers (`/agents/<agent>/<endpoint>`).
++    pub fn logical_endpoint(&self, endpoint: &str) -> String {
++        let agent = if self.agent_name.is_empty() { "_" } else { &self.agent_name };
++        format!("/agents/{agent}/{endpoint}")
++    }
+ 
+     /// Where this worker's own delegations to `endpoint` go: Cloud, in the worker's deployment
+     /// (so development calls never reach production), or the worker's public listener.
+diff --git a/rust/crates/lk-agents-abi/src/worker/server_host.rs b/rust/crates/lk-agents-abi/src/worker/server_host.rs
+index 4b11e92..9a72c18 100644
+--- a/rust/crates/lk-agents-abi/src/worker/server_host.rs
++++ b/rust/crates/lk-agents-abi/src/worker/server_host.rs
+@@ -71,6 +71,10 @@ pub trait ServerConfig: Send + Sync {
+     /// Where this worker's delegations to `endpoint` go: Cloud, in the worker's deployment, or
+     /// the worker's public listener. Raises before the server knows which.
+     #[host(call)]
+     fn delegation_url(&self, endpoint: String) -> Result<String, WorkerError>;
++
++    /// Durable logical identity for a same-app endpoint (`/agents/<agent>/<endpoint>`).
++    #[host(call)]
++    fn logical_endpoint(&self, endpoint: String) -> Result<String, WorkerError>;
+ }
+diff --git a/rust/crates/lk-agents-abi/src/a2a/remote.rs b/rust/crates/lk-agents-abi/src/a2a/remote.rs
+index 55c910a..d82f4e2 100644
+--- a/rust/crates/lk-agents-abi/src/a2a/remote.rs
++++ b/rust/crates/lk-agents-abi/src/a2a/remote.rs
+@@ -184,7 +184,8 @@ pub trait RemoteInteraction: Send + Sync + Sized + 'static {
+         project_url: String,
+         api_key: String,
+         api_secret: String,
+-        #[host(default = None)] remote_id: Option<String>,
++        #[host(default = None)] remote_id: Option<String>,
++        #[host(default = None)] endpoint_identity: Option<String>,
+     ) -> Result<Self, AgentClientError>;
+ 
+diff --git a/rust/crates/lk-agents-runtime/src/delegation/remote/mod.rs b/rust/crates/lk-agents-runtime/src/delegation/remote/mod.rs
+index 7144b2c..f92e1a5 100644
+--- a/rust/crates/lk-agents-runtime/src/delegation/remote/mod.rs
++++ b/rust/crates/lk-agents-runtime/src/delegation/remote/mod.rs
+@@ -88,10 +88,16 @@ impl RemoteInteractionImpl {
+         api_key: String,
+         api_secret: String,
+         remote_id: Option<String>,
++        endpoint_identity: Option<String>,
+     ) -> Result<Self, AgentClientError> {
+-        let endpoint = configuration::endpoint(&endpoint)?;
+-        let remote_id = configuration::remote_id(&endpoint, remote_id)?;
++        let transport_url = configuration::endpoint(&endpoint)?;
++        // External URLs remain strictly pinned to their canonical URL (preserving anti-hijack
++        // checks in `session::remote::state`). Same-app A2AEndpoints pin their durable logical
++        // path (`/agents/<agent>/<endpoint>`) while dispatching HTTP over `transport_url`.
++        let pinned_endpoint = match endpoint_identity {
++            Some(logical) if !logical.trim().is_empty() => logical,
++            _ => transport_url.clone(),
++        };
++        let remote_id = configuration::remote_id(&pinned_endpoint, remote_id)?;
+         ...
+     }
+ }
+diff --git a/python/livekit-agents/livekit/agents/a2a.py b/python/livekit-agents/livekit/agents/a2a.py
+index 3a91c08..e41f8c2 100644
+--- a/python/livekit-agents/livekit/agents/a2a.py
++++ b/python/livekit-agents/livekit/agents/a2a.py
+@@ -78,18 +78,28 @@ class RemoteAgent:
+         if isinstance(target, str):
+             url = target
+             self._url: Callable[[], str] = lambda: url
++            self._endpoint_identity: Callable[[], str | None] = lambda: None
+             if name is not None and description is not None:
+                 self._card = _core._core_delegation_tool(name, description)
+         else:
+             self._url = target.delegation_url
++            self._endpoint_identity = target.logical_endpoint
+             self._card = _core._core_delegation_tool(
+                 name or target.name, description or target.description
+             )
+             _referenced.add(target)
+ 
+     @property
+     def id(self) -> str:
+-        """The stable identity used by saved remote state and voice eligibility."""
+-        return _core._core_remote_id(self._url(), self._id)
++        """The stable identity used by saved remote state and voice eligibility.
++
++        For a same-app ``A2AEndpoint``, defaults to its deployment- and port-independent
++        logical identity (``/agents/<agent>/<endpoint>``) so durable tasks survive worker
++        restarts and rolling deployments. External URLs still default to their canonical URL.
++        """
++        identity = self._endpoint_identity() or self._url()
++        return _core._core_remote_id(identity, self._id)
+ 
+@@ -179,6 +189,7 @@ class _RemoteTool(Toolset):
+             ctx.function_call,
+             *project,
+             agent.id,
++            agent._endpoint_identity(),
+         )
+@@ -238,7 +249,11 @@ class _RemoteTool(Toolset):
+     async def _invoke_cancel(self, ctx: RunContext, raw_arguments: dict[str, object]) -> ToolReport:
+         agent = self._agent
+         interaction = _core._core_RemoteInteraction(
+-            agent._url(), ctx.function_call, *_server_credentials(), agent.id
++            agent._url(),
++            ctx.function_call,
++            *_server_credentials(),
++            agent.id,
++            agent._endpoint_identity(),
+         )
+@@ -429,6 +444,12 @@ class A2AEndpoint:
+         return self._config.delegation_url(self.name)
+ 
++    def logical_endpoint(self) -> str:
++        """Stable logical identity for this endpoint across restarts and deployments."""
++        if self._config is None:
++            return f"/agents/_/{self.name}"
++        return self._config.logical_endpoint(self.name)
++
+     def card(self, base_url: str | None = None) -> dict[str, JsonValue]:
