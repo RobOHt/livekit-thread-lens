@@ -13,10 +13,21 @@ let sqlPromise: Promise<SqlJsStatic> | null = null;
 
 function getSql(wasmLocateUrl?: string): Promise<SqlJsStatic> {
   if (!sqlPromise) {
-    sqlPromise = initSqlJs({
-      locateFile: (file: string) =>
-        wasmLocateUrl ?? `${import.meta.env.BASE_URL}${file}`,
-    });
+    sqlPromise = (async () => {
+      if (wasmLocateUrl) {
+        return initSqlJs({ locateFile: () => wasmLocateUrl });
+      }
+      const wasmUrl = `${import.meta.env.BASE_URL}sql-wasm.wasm`;
+      const res = await fetch(wasmUrl);
+      if (!res.ok) {
+        throw new Error(`Failed to fetch ${wasmUrl} (HTTP ${res.status})`);
+      }
+      const wasmBinary = await res.arrayBuffer();
+      return initSqlJs({
+        wasmBinary,
+        locateFile: () => wasmUrl,
+      });
+    })();
   }
   return sqlPromise;
 }
